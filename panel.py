@@ -2532,13 +2532,7 @@ def normalize_rt_concept_df(df: pd.DataFrame) -> pd.DataFrame:
         out["change_pct"] = df[pct_col].apply(safe_to_float)
     else:
         out["change_pct"] = np.nan
-    # Heuristic: if values look like decimals (e.g., 0.0057), convert to percent points
-    try:
-        _m = pd.to_numeric(out["change_pct"], errors="coerce").abs().median()
-        if np.isfinite(_m) and (_m < 0.2):
-            out["change_pct"] = out["change_pct"] * 100.0
-    except Exception:
-        pass
+    # 实时题材涨跌幅字段以百分点表示，包括带百分号的文本。
     if amt_col:
         out["amount"] = df[amt_col].apply(safe_to_float)
     else:

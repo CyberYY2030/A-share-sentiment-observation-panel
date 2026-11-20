@@ -136,6 +136,19 @@ class PanelSmokeTests(unittest.TestCase):
         self.assertEqual(theme["涨跌幅(%)"].tolist(), ["1.25"])
         self.assertTrue(any("沪市" in caption.value and "000001" in caption.value for caption in rendered.caption))
 
+    def test_calm_intraday_theme_percent_points_reach_the_table(self):
+        codes = ["885000", "885001", "885002"]
+        concept = pd.DataFrame({"index_code": codes, "change_pct": ["0.10%", -0.05, 0], "amount": [3e9] * 3})
+        indices = pd.DataFrame({"sec_code": ["399001", "000001"], "amount": [5e11, 5e11]})
+        with mock.patch.object(panel, "ak_fetch_a_spot_any", side_effect=RuntimeError("offline")), \
+             mock.patch.object(panel, "adata_fetch_index_current", return_value=indices), \
+             mock.patch.object(panel, "adata_fetch_concept_current_ths", return_value=concept):
+            # 复用既有 AppTest 入口及其页面无异常断言。
+            rendered = self._run(dt.datetime(2026, 10, 14, 10, 30))  # noqa: leading-underscore
+        theme = rendered.dataframe[-1].value.set_index("概念代码")
+        self.assertEqual(theme.loc[codes, "涨跌幅(%)"].tolist(), ["0.10", "-0.05", "0.00"])
+        self.assertEqual(set(theme["当日成交额占比(%)"]), {"0.30"})
+
     def test_diagnostics_hidden_until_debug_is_on(self) -> None:
         now = dt.datetime(2026, 10, 13, 20, 0)
         at = self._run(now)
