@@ -775,6 +775,15 @@ def calc_backfill_days(local_d: Optional[str], remote_d: Optional[str], cap: int
 
 
 
+def missing_required_indices(stock_db, day):
+    with closing(connect(stock_db)) as connection:
+        placeholders = ",".join("?" for code in REQUIRED_INDEX_CODES)
+        rows = connection.execute(f"SELECT DISTINCT sec_code FROM kline_daily WHERE sec_type='index' "
+                                  f"AND trade_date=? AND sec_code IN ({placeholders})", (day, *REQUIRED_INDEX_CODES))
+        present = {row[0] for row in rows}
+    return [code for code in REQUIRED_INDEX_CODES if code not in present]
+
+
 def maybe_backfill_all(stock_db: str, concept_db: str | None, etf_db: str | None, force: bool = False,
                        return_codes: dict | None = None) -> tuple[dict, list[str]]:
     """Update DBs via *daily close* endpoints (baostock/adata) if local DB is behind the interface.
@@ -834,22 +843,13 @@ def maybe_backfill_all(stock_db: str, concept_db: str | None, etf_db: str | None
 
     # Ensure required indices exist on remote_stock day (quality check)
     try:
-        con = connect(stock_db)
-        ok = True
-        for c in REQUIRED_INDEX_CODES:
-            r = con.execute(
-                "SELECT 1 FROM kline_daily WHERE sec_type='index' AND sec_code=? AND trade_date=? LIMIT 1",
-                (c, remote_stock),
-            ).fetchone()
-            if r is None:
-                ok = False
-                break
-        con.close()
-        if not ok:
+        if missing_required_indices(stock_db, remote_stock):
             need_stock = True
             logs.append("index quality check failed for remote_stock day -> will backfill indexes")
-    except Exception:
-        pass
+        else:
+            pass
+    except Exception as error:
+        logs.append(f"[BAOSTOCK] 补数前必需指数核查失败（{remote_stock}）：{error}")
 
     # -------- stock/index backfill (baostock daily close) --------
     if need_stock and remote_stock:
@@ -865,20 +865,13 @@ def maybe_backfill_all(stock_db: str, concept_db: str | None, etf_db: str | None
 
             # post-check: required indices on remote_stock
             try:
-                con2 = connect(stock_db)
-                missing = []
-                for c in REQUIRED_INDEX_CODES:
-                    r = con2.execute(
-                        "SELECT 1 FROM kline_daily WHERE sec_type='index' AND sec_code=? AND trade_date=? LIMIT 1",
-                        (c, remote_stock),
-                    ).fetchone()
-                    if r is None:
-                        missing.append(c)
-                con2.close()
+                missing = missing_required_indices(stock_db, remote_stock)
                 if missing:
                     logs.append(f"[BAOSTOCK] warning: still missing required indices on {remote_stock}: {missing}")
-            except Exception:
-                pass
+                else:
+                    pass
+            except Exception as error:
+                logs.append(f"[BAOSTOCK] 补数后必需指数核查失败（{remote_stock}）：{error}")
         else:
             logs.append("baostock backfill script not found -> skip stock/index daily DB update")
 

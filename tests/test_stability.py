@@ -318,6 +318,14 @@ class IncrementalRecoveryTests(unittest.TestCase):
         self.assertFalse(validation["ok"])
         self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
 
+    def test_required_index_query_errors_reach_backfill_log(self):
+        missing_table = str(self.base / "empty.sqlite")
+        with mock.patch.object(panel, "run_cmd", return_value=(0, "finished")):
+            dates, logs = panel.maybe_backfill_all(missing_table, None, None, force=True)
+        for stage in ("补数后", "补数前"):
+            self.assertTrue(any(stage in line and "必需指数核查失败" in line and self.days[-1] in line
+                                and "no such table: kline_daily" in line for line in logs), logs)
+
     def test_latest_day_repair_uses_small_windows_and_passes_validation(self):
         path = self.paths["concept"]
         with sqlite3.connect(path) as con:
