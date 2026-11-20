@@ -23,6 +23,8 @@ import requests
 import sys
 import threading
 import time
+from contextlib import closing
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple, Any
@@ -773,7 +775,8 @@ def calc_backfill_days(local_d: Optional[str], remote_d: Optional[str], cap: int
 
 
 
-def maybe_backfill_all(stock_db: str, concept_db: Optional[str], etf_db: Optional[str], force: bool = False) -> Tuple[Dict[str, Optional[str]], List[str]]:
+def maybe_backfill_all(stock_db: str, concept_db: str | None, etf_db: str | None, force: bool = False,
+                       return_codes: dict | None = None) -> tuple[dict, list[str]]:
     """Update DBs via *daily close* endpoints (baostock/adata) if local DB is behind the interface.
     - Stock/index DB: baostock daily kline (with indexes)
     - Concept DB: adata daily kline (THS concept index)
@@ -785,6 +788,8 @@ def maybe_backfill_all(stock_db: str, concept_db: Optional[str], etf_db: Optiona
       - Backfill window is incremental (missing_days + small buffer, capped) to keep it lightweight.
     """
     logs: List[str] = []
+
+    return_codes = {} if return_codes is None else return_codes
 
     # Trade calendar fallback (cheap). Interface probing may return None.
     cal_last = get_source_last_trade_day()
@@ -853,6 +858,7 @@ def maybe_backfill_all(stock_db: str, concept_db: Optional[str], etf_db: Optiona
             d = str(max(days_stock, 5)) if (not force) else "60"
             cmd = [sys.executable, sp, "--db", stock_db, "--days", d, "--asof", remote_stock, "--with-indexes"]
             rc, out = run_cmd(cmd)
+            return_codes["stock"] = rc
             logs.append(f"[BAOSTOCK] rc={rc} days={d} asof={remote_stock}")
             if out:
                 logs.append(out[:2000])
@@ -902,6 +908,7 @@ def maybe_backfill_all(stock_db: str, concept_db: Optional[str], etf_db: Optiona
                 if rc == 0:
                     break
 
+            return_codes["concept"] = last_rc
             if last_rc != 0:
                 logs.append("[CONCEPT] warning: concept backfill failed (see logs above).")
         else:
@@ -914,6 +921,7 @@ def maybe_backfill_all(stock_db: str, concept_db: Optional[str], etf_db: Optiona
             d = str(max(days_etf, 5)) if (not force) else "60"
             cmd = [sys.executable, sp, "--db", etf_db, "--days", d, "--asof", remote_etf]
             rc, out = run_cmd(cmd)
+            return_codes["etf"] = rc
             logs.append(f"[ETF] rc={rc} days={d} asof={remote_etf}")
             if out:
                 logs.append(out[:2000])
@@ -1116,51 +1124,60 @@ def validate_db_latest_day(stock_db: str, concept_db: Optional[str], tz_offset_h
     return {"ok": ok, "expected_day": expected_day, "issues": issues, "details": details}
 
 
-def _delete_rows_for_trade_date_stock_index(stock_db: str, trade_date: str, codes: Optional[List[str]] = None) -> int:
-    """Delete index rows on a given trade_date (best-effort)."""
-    try:
-        con = connect(stock_db)
-        if not table_exists(con, "kline_daily"):
-            con.close()
-            return 0
-        schema = detect_kline_schema_stock(con, "kline_daily")
-        if any(schema.get(k) is None for k in ["sec_type", "date", "code"]):
-            con.close()
-            return 0
-        sec_type_col, date_col, code_col = schema["sec_type"], schema["date"], schema["code"]
-        if codes:
-            ph = ",".join(["?"] * len(codes))
-            sql = f"DELETE FROM kline_daily WHERE {sec_type_col}='index' AND substr(replace({date_col},'/','-'),1,10)=? AND {code_col} IN ({ph})"
-            params = tuple([trade_date] + list(codes))
+@dataclass
+class RepairDayBackup:
+    path: str
+    table: str
+    predicate: str
+    params: tuple
+    rows: list
+    columns: tuple
+    deleted: int
+    identity: tuple
+
+    def missing_originals(self):
+        expected = {tuple(row[column] for column in self.identity) for row in self.rows}
+        identifiers = ",".join(self.identity)
+        with closing(connect(self.path)) as connection:
+            present = connection.execute(f"SELECT {identifiers} FROM {self.table} WHERE {self.predicate}", self.params)
+            return len(expected.difference(map(tuple, present)))
+
+    def restore(self):
+        with closing(connect(self.path)) as connection, connection:
+            connection.execute(f"DELETE FROM {self.table} WHERE {self.predicate}", self.params)
+            placeholders = ",".join("?" for column in self.columns)
+            columns = ",".join(self.columns)
+            connection.executemany(f"INSERT INTO {self.table} ({columns}) VALUES ({placeholders})", self.rows)
+
+
+def prepare_repair_day(path, trade_date, domain):
+    with closing(connect(path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if domain == "stock":
+            table = "kline_daily"
+            schema = detect_kline_schema_stock(connection, table)
+            required = ",".join("?" for code in REQUIRED_INDEX_CODES)
+            indices = f"({schema['sec_type']}='index' AND {schema['code']} IN ({required}))"
+            # The child also overwrites stocks, but only indices need deleting to trigger the refresh.
+            scope = f" AND ({schema['sec_type']}='stock' OR {indices})"
+            delete_scope = f" AND {indices}"
+            params = (trade_date, *REQUIRED_INDEX_CODES)
+            identity = (schema["sec_type"], schema["code"])
         else:
-            sql = f"DELETE FROM kline_daily WHERE {sec_type_col}='index' AND substr(replace({date_col},'/','-'),1,10)=?"
+            table = "concept_kline_ths" if table_exists(connection, "concept_kline_ths") else "concept_kline"
+            schema = detect_concept_kline_schema(connection, table)
+            scope = delete_scope = ""
+            identity = (schema["code"],)
             params = (trade_date,)
-        cur = con.execute(sql, params)
-        con.commit()
-        n = int(cur.rowcount) if cur.rowcount is not None else 0
-        con.close()
-        return n
-    except Exception:
-        return 0
-
-
-def _delete_rows_for_trade_date_concept(concept_db: str, trade_date: str) -> int:
-    """Delete concept rows on a given trade_date (best-effort)."""
-    try:
-        con = connect(concept_db)
-        table = "concept_kline_ths" if table_exists(con, "concept_kline_ths") else ("concept_kline" if table_exists(con, "concept_kline") else None)
-        if table is None:
-            con.close()
-            return 0
-        schema = detect_concept_kline_schema(con, table)
-        date_col = schema.get("date") or "trade_date"
-        cur = con.execute(f"DELETE FROM {table} WHERE substr(replace({date_col},'/','-'),1,10)=?", (trade_date,))
-        con.commit()
-        n = int(cur.rowcount) if cur.rowcount is not None else 0
-        con.close()
-        return n
-    except Exception:
-        return 0
+        if not table_exists(connection, table):
+            return None
+        else:
+            day = f"substr(replace({schema['date']},'/','-'),1,10)=?"
+            cursor = connection.execute(f"SELECT * FROM {table} WHERE {day}{scope}", params)
+            columns = tuple('"' + field[0].replace('"', '""') + '"' for field in cursor.description)
+            rows = cursor.fetchall()
+            deleted = connection.execute(f"DELETE FROM {table} WHERE {day}{delete_scope}", params).rowcount
+            return RepairDayBackup(path, table, day + scope, params, rows, columns, deleted, identity)
 
 
 def repair_latest_trade_day_daily(stock_db: str, concept_db: Optional[str], etf_db: Optional[str], tz_offset_hours: int = 8) -> Tuple[bool, List[str], Dict[str, Any]]:
@@ -1175,21 +1192,50 @@ def repair_latest_trade_day_daily(stock_db: str, concept_db: Optional[str], etf_
     expected_day = get_source_last_trade_day(tz_offset_hours=int(tz_offset_hours))
     logs.append(f"repair_expected_day={expected_day}")
 
-    # Delete latest day (concept + required indices) to avoid 'bad day' lingering
-    if concept_db:
-        deleted_c = _delete_rows_for_trade_date_concept(concept_db, expected_day)
-        logs.append(f"delete_concept_rows({expected_day})={deleted_c}")
+    backups = {}
+    return_codes = {}
+    try:
+        for domain, path in (("stock", stock_db), ("concept", concept_db)):
+            backup = prepare_repair_day(path, expected_day, domain) if path else None
+            if backup is not None:
+                backups[domain] = backup
+                logs.append(f"{domain}: 删除 {backup.deleted} 行")
+            else:
+                continue
+        local_after, backfill_logs = maybe_backfill_all(stock_db, concept_db, etf_db, return_codes=return_codes)
+        logs.extend(backfill_logs[-200:])
+        logs.append(f"local_after={local_after}")
+        failures = [f"{domain} rc={status}" for domain, status in return_codes.items() if status != 0]
+        for domain, backup in backups.items():
+            if backup.deleted and domain not in return_codes:
+                failures.append(f"{domain} 未执行补数")
+            elif return_codes.get(domain) == 0 and (missing := backup.missing_originals()):
+                failures.append(f"{domain} {expected_day} 仍缺少 {missing} 条原有日线")
+            else:
+                continue
+    except Exception as error:
+        failures = [str(error)]
 
-    deleted_i = _delete_rows_for_trade_date_stock_index(stock_db, expected_day, codes=list(REQUIRED_INDEX_CODES))
-    logs.append(f"delete_index_rows({expected_day})={deleted_i}")
-
-    # The deleted day now reads as "behind", so an incremental run refetches it
-    # (stock rows for the last few days are overwritten too) without a 60-day rebuild.
-    local_after, bflogs = maybe_backfill_all(stock_db, concept_db, etf_db, force=False)
-    logs.extend(bflogs[-200:])  # keep recent tail
-    logs.append(f"local_after={local_after}")
+    if failures:
+        restored = 0
+        for domain, backup in backups.items():
+            try:
+                backup.restore()
+            except sqlite3.Error as error:
+                failures.append(f"{domain} {expected_day} 回滚失败：{error}")
+            else:
+                restored += len(backup.rows)
+        reason = f"修复失败（{', '.join(failures)}），已回滚 {restored} 行"
+        logs.append(reason)
+    else:
+        reason = ""
 
     val = validate_db_latest_day(stock_db, concept_db, tz_offset_hours=int(tz_offset_hours))
+    if reason:
+        val["issues"].append(reason)
+        val["ok"] = False
+    else:
+        pass
     if not val.get("ok", False):
         logs.append("repair_validate_failed:")
         for s in val.get("issues", [])[:50]:
@@ -3798,7 +3844,7 @@ def main():
 
     # Auto: once per trading day after close
     try:
-        if auto_daily_sync:
+        if auto_daily_sync and not repair_latest_btn:
             now_cn = _now_with_tz_offset(int(tz_offset))
             td = _today_trade_date_cn(now_cn, int(tz_offset))
             if td is not None and _is_after_close_cn(now_cn, int(tz_offset)):
@@ -3811,6 +3857,8 @@ def main():
                         stock_db=stock_db, concept_db=concept_db, tz_offset_hours=int(tz_offset)
                     )
                     _st_rerun_safe()
+        else:
+            pass
     except Exception:
         pass
 

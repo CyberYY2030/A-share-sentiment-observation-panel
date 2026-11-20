@@ -235,6 +235,89 @@ class IncrementalRecoveryTests(unittest.TestCase):
             self.assertLessEqual(self.days[-n], missing[0])
         self._assert_complete()
 
+    def test_repair_rolls_back_on_etf_child_failure_and_older_remote_day(self):
+        day = self.days[-1]
+        previous = self.days[-2]
+        for failure in ("etf", "earlier close"):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                if failure == "etf":
+                    with sqlite3.connect(self.paths["etf"]) as connection:
+                        connection.execute("DELETE FROM etf_total WHERE trade_date=?", (day,))
+                    def backfill(command):
+                        if str(self.paths["etf"]) in command:
+                            return 7, "failed"
+                        else:
+                            # 复用合成补数子进程替身，只让 ETF 分支失败。
+                            return self._backfill(command)  # noqa: leading-underscore
+                    stack.enter_context(mock.patch.object(panel, "run_cmd", side_effect=backfill))
+                else:
+                    for source in ("get_remote_latest_close_day_stock_indexes", "get_remote_latest_close_day_concept"):
+                        stack.enter_context(mock.patch.object(panel, source, return_value=previous))
+                    with sqlite3.connect(self.paths["stock"]) as connection:
+                        connection.execute("DELETE FROM kline_daily WHERE trade_date=? AND sec_type='index'", (previous,))
+                    with sqlite3.connect(self.paths["concept"]) as connection:
+                        connection.execute("DELETE FROM concept_kline WHERE trade_date=?", (previous.replace("-", "/"),))
+                success, logs, validation = panel.repair_latest_trade_day_daily(*map(str, self.paths.values()))
+                self.assertFalse(success, failure)
+                self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
+                self.assertFalse(validation["ok"])
+                with sqlite3.connect(self.paths["concept"]) as connection:
+                    count = connection.execute("SELECT COUNT(*) FROM concept_kline WHERE trade_date=?", (day.replace("-", "/"),)).fetchone()[0]
+                self.assertEqual(count, 120)
+
+    def test_success_exit_with_partial_target_day_restores_original_codes(self):
+        day = self.days[-1]
+        def write_one(command):
+            path = Path(command[command.index("--db") + 1])
+            if path == self.paths["stock"]:
+                table = "kline_daily"
+                row = next(row for row in self.saved["stock"][table] if row[0] == "index" and row[2] == day)
+            else:
+                table = "concept_kline"
+                row = next(row for row in self.saved["concept"][table] if row[0] == day.replace("-", "/"))
+            with sqlite3.connect(path) as connection:
+                connection.execute(f"INSERT INTO {table} VALUES ({','.join('?' for column in row)})", row)
+            return 0, "one code saved"
+        with mock.patch.object(panel, "run_cmd", side_effect=write_one):
+            success, logs, validation = panel.repair_latest_trade_day_daily(*map(str, self.paths.values()))
+        self.assertFalse(success)
+        self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
+        with sqlite3.connect(self.paths["concept"]) as connection:
+            self.assertEqual(set(connection.execute("SELECT * FROM concept_kline")), set(self.saved["concept"]["concept_kline"]))
+
+    def test_one_blocked_restore_still_restores_other_database_and_returns_log(self):
+        def failed_child(command):
+            with sqlite3.connect(self.paths["stock"]) as connection:
+                connection.execute("CREATE TRIGGER IF NOT EXISTS block_restore BEFORE INSERT ON kline_daily "
+                                   "BEGIN SELECT RAISE(ABORT, 'fixture denied insert'); END")
+            return 9, "child failed"
+        with mock.patch.object(panel, "run_cmd", side_effect=failed_child):
+            success, logs, validation = panel.repair_latest_trade_day_daily(*map(str, self.paths.values()))
+        self.assertFalse(success)
+        self.assertIn("fixture denied insert", " ".join(validation["issues"]))
+        self.assertTrue(any("已回滚 120 行" in line for line in logs), logs)
+        with sqlite3.connect(self.paths["concept"]) as connection:
+            self.assertEqual(set(connection.execute("SELECT * FROM concept_kline")), set(self.saved["concept"]["concept_kline"]))
+
+    def test_failed_repair_restores_original_rows_after_partial_child_writes(self):
+        day = self.days[-1]
+        def failed_child(command):
+            with sqlite3.connect(self.paths["stock"]) as connection:
+                connection.execute("UPDATE kline_daily SET close=-7 WHERE trade_date=?", (day,))
+            with sqlite3.connect(self.paths["concept"]) as connection:
+                connection.execute("INSERT OR REPLACE INTO concept_kline VALUES (?, '999999', 4, NULL, 1, NULL, 3)", (day.replace("-", "/"),))
+            return 9, "partial write"
+
+        with mock.patch.object(panel, "run_cmd", side_effect=failed_child):
+            success, logs, validation = panel.repair_latest_trade_day_daily(*map(str, self.paths.values()))
+        for kind, table in [("stock", "kline_daily"), ("concept", "concept_kline")]:
+            with sqlite3.connect(self.paths[kind]) as connection:
+                restored = connection.execute(f"SELECT * FROM {table}").fetchall()
+            self.assertEqual(set(restored), set(self.saved[kind][table]), f"{kind} repair changed original rows")
+        self.assertFalse(success)
+        self.assertFalse(validation["ok"])
+        self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
+
     def test_latest_day_repair_uses_small_windows_and_passes_validation(self):
         path = self.paths["concept"]
         with sqlite3.connect(path) as con:
