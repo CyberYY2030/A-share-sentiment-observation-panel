@@ -111,6 +111,31 @@ class PanelSmokeTests(unittest.TestCase):
         self.assertNotEqual(_metric(rendered, "小盘-大盘相对").value, "—")
         self.assertEqual(len(rendered.dataframe[-1].value), 30)
 
+    def test_close_share_requires_both_markets(self):
+        with sqlite3.connect(Path(panel.app_dir()) / "data/a_share_mvp.db") as connection:
+            connection.execute("UPDATE kline_daily SET amount=NULL WHERE trade_date=? AND sec_code='399001'", (DAYS[-1],))
+        # 复用既有 AppTest 入口及其页面无异常断言。
+        rendered = self._run(dt.datetime(2026, 10, 13, 20))  # noqa: leading-underscore
+        theme = rendered.dataframe[-1].value
+        self.assertEqual(set(theme["当日成交额占比(%)"]), {"—"})
+        self.assertNotIn("—", theme["涨跌幅(%)"].tolist())
+        self.assertTrue(any("深市" in caption.value and "399001" in caption.value for caption in rendered.caption))
+
+    def test_intraday_share_requires_distinct_markets_and_preserves_live_returns(self):
+        quotes = pd.DataFrame({"sec_code": ["600000"], "change_pct": [1.0], "amount": [1000]})
+        concept = pd.DataFrame({"index_code": ["885000"], "change_pct": [1.25], "amount": [3e9]})
+        only_shenzhen = pd.DataFrame({"sec_code": ["399001", "399001"], "amount": [5e11, 5e11]})
+        with mock.patch.object(panel, "ak_fetch_a_spot_any", return_value=(quotes, "fixture")), \
+             mock.patch.object(panel, "ak_fetch_index_spot_any", return_value=(pd.DataFrame({"sec_code": ["000300", "000852"], "change_pct": [1, 1]}), "fixture")), \
+             mock.patch.object(panel, "adata_fetch_index_current", return_value=only_shenzhen), \
+             mock.patch.object(panel, "adata_fetch_concept_current_ths", return_value=concept):
+            # 复用既有 AppTest 入口及其页面无异常断言。
+            rendered = self._run(dt.datetime(2026, 10, 14, 10, 30))  # noqa: leading-underscore
+        theme = rendered.dataframe[-1].value
+        self.assertEqual(theme["当日成交额占比(%)"].tolist(), ["—"])
+        self.assertEqual(theme["涨跌幅(%)"].tolist(), ["1.25"])
+        self.assertTrue(any("沪市" in caption.value and "000001" in caption.value for caption in rendered.caption))
+
     def test_diagnostics_hidden_until_debug_is_on(self) -> None:
         now = dt.datetime(2026, 10, 13, 20, 0)
         at = self._run(now)

@@ -1040,17 +1040,18 @@ def validate_db_latest_day(stock_db: str, concept_db: Optional[str], tz_offset_h
                           WHERE {sec_type_col}='index' AND {code_col} IN (?,?) AND substr(replace({date_col},'/','-'),1,10)=?""",
                     (CODE_SH000001, CODE_SZ399001, expected_stock_day),
                 ).fetchall()
-                if r2:
-                    raw = pd.Series({str(x[0]): safe_to_float(x[1]) for x in r2})
+                raw = pd.Series({str(row[0]): safe_to_float(row[1]) for row in r2}, dtype=float).reindex(MARKET_INDICES)
+                if (np.isfinite(raw) & raw.gt(0)).all():
                     scaled, f = scale_amount_series_to_yuan(raw)
-                    mv = float(np.nansum(pd.to_numeric(scaled, errors="coerce").values))
+                    mv = float(scaled.sum(min_count=2))
                     details["index_turnover_scale_factor"] = float(f)
                     details["index_turnover_yuan_sum"] = mv
                     # rough sanity window: 10bn to 20tn yuan
                     if not (1e10 <= mv <= 2e13):
                         issues.append(f"stock_db: market turnover (000001+399001) looks abnormal on {expected_stock_day}: {mv:.3g} 元")
                 else:
-                    issues.append(f"stock_db: cannot read 000001/399001 amount on {expected_stock_day} for plausibility check")
+                    missing_markets = [label for code, label in MARKET_INDICES.items() if not (np.isfinite(raw[code]) and raw[code] > 0)]
+                    issues.append(f"stock_db: {expected_stock_day} 缺少{', '.join(missing_markets)}指数成交额")
             except Exception as e:
                 issues.append(f"stock_db: turnover plausibility check failed: {e}")
 
@@ -1639,14 +1640,24 @@ def load_index_series(con: sqlite3.Connection, codes: List[str], dates: List[pd.
     return df.dropna(subset=["trade_date", "sec_code"])
 
 
+MARKET_INDICES = {CODE_SH000001: "沪市（000001）", CODE_SZ399001: "深市（399001）"}
+
+
+def market_index_amounts(quotes):
+    columns = ["trade_date", "sec_code", "amount"]
+    if quotes is None or not set(columns).issubset(quotes.columns):
+        return pd.DataFrame(columns=list(MARKET_INDICES), dtype=float)
+    else:
+        selected = quotes.loc[quotes["sec_code"].isin(MARKET_INDICES), columns].copy()
+        amounts = selected["amount"].apply(safe_to_float).astype(float)
+        selected["amount"] = amounts.where(np.isfinite(amounts) & amounts.gt(0))
+        selected = selected.drop_duplicates(["trade_date", "sec_code"], keep="last")
+        return selected.pivot(index="trade_date", columns="sec_code", values="amount").reindex(columns=list(MARKET_INDICES))
+
+
 def compute_market_turnover(index_df: pd.DataFrame) -> pd.Series:
-    """market turnover = amount(sh000001)+amount(sz399001) per date"""
-    if index_df is None or index_df.empty:
-        return pd.Series(dtype=float)
-    df = index_df[index_df["sec_code"].isin([CODE_SH000001, CODE_SZ399001])].copy()
-    if df.empty:
-        return pd.Series(dtype=float)
-    return df.groupby("trade_date")["amount"].sum().sort_index()
+    """Sum positive turnover from both distinct markets on the same day."""
+    return market_index_amounts(index_df).sum(axis=1, min_count=2)
 
 
 def infer_amount_scale_to_yuan_with_target(
@@ -1729,10 +1740,7 @@ def build_market_turnover(
         t["sec_code"] = t["sec_code"].apply(canonical_code)
         t["amount"] = t["amount"].apply(safe_to_float)
         t = t.dropna(subset=["trade_date", "sec_code"])
-        sub = t[t["sec_code"].isin([CODE_SH000001, CODE_SZ399001])][["trade_date", "sec_code", "amount"]]
-        if not sub.empty:
-            piv = sub.pivot_table(index="trade_date", columns="sec_code", values="amount", aggfunc="last")
-            idx_amt = (piv.get(CODE_SH000001) + piv.get(CODE_SZ399001)).reindex(dates).astype(float)
+        idx_amt = compute_market_turnover(t).reindex(dates)
 
     idx_amt = idx_amt.where(idx_amt > 0)
 
@@ -3953,12 +3961,9 @@ def main():
             latest_dt = dates[-1]
 
             # 仅用 000001+399001 构建的“严格分母”（不使用 stock sum 修补），供“题材成交额占比”等指标使用
-            try:
-                market_turnover_idx_only_raw = compute_market_turnover(index_df)
-                market_turnover_idx_only, f_idx_only = scale_amount_series_to_yuan(market_turnover_idx_only_raw)
-                msgs_turnover.append(f"严格分母(000001+399001)成交额缩放因子={f_idx_only:g}")
-            except Exception:
-                market_turnover_idx_only = market_turnover
+            close_amounts = market_index_amounts(index_df)
+            market_turnover_idx_only, scale = scale_amount_series_to_yuan(close_amounts.sum(axis=1, min_count=2))
+            msgs_turnover.append(f"严格分母(000001+399001)成交额缩放因子={scale:g}")
         finally:
             conS.close()
 
@@ -4040,7 +4045,7 @@ def main():
                         "close_scaled_index_amount(元)：",
                         {k: (float(v) if np.isfinite(v) else None) for k, v in zip(raw.index.tolist(), scaled_vals.tolist())},
                     )
-                    st.write("close_market_turnover_sum(元)：", float(np.nansum(scaled_vals)))
+                    st.write("close_market_turnover_sum(元)：", market_turnover_idx_only.get(panel_close_dt))
                 else:
                     st.write("close_index_amount：", "N/A（index_df 里未找到 panel_close_dt 当天的 000001/399001 成交额）")
 
@@ -4361,6 +4366,7 @@ def main():
     concept_df_for_theme = concept_df
     market_turnover_for_theme = market_turnover_idx_only
     theme_latest_dt = panel_close_dt
+    theme_amounts = close_amounts.reindex([panel_close_dt]).iloc[0]
     rt_theme_msgs: List[str] = []
     rt_turnover_diag: Dict[str, Any] = {}
 
@@ -4369,7 +4375,6 @@ def main():
         today_ts = snapshot_trade_dt
 
         concept_ok = False
-        mkt_ok = False
 
         # 1) 概念实时快照（含成交额/涨跌幅）
         try:
@@ -4399,46 +4404,28 @@ def main():
         except Exception as e:
             rt_theme_msgs.append(f"概念实时快照(adata)失败: {e}")
 
-        # 2) 指数实时快照（用于全市场成交额：000001+399001）
-        try:
-            rt_idx = normalize_rt_index_df(adata_fetch_index_current())
-            if not rt_idx.empty:
-                rt_theme_msgs.append(f"指数实时快照(adata) n={len(rt_idx)}")
-                use_idx = rt_idx[rt_idx["sec_code"].isin([CODE_SH000001, CODE_SZ399001])].copy()
-                if not use_idx.empty:
-                    # raw amount diagnostics (before unit scaling)
-                    for _, r in use_idx.iterrows():
-                        rt_turnover_diag[str(r.get("sec_code", ""))] = safe_to_float(r.get("amount"))
-
-                    if use_idx["amount"].notna().any():
-                        amt_scaled, f_amt = scale_amount_series_to_yuan(use_idx["amount"])
-                        rt_turnover_diag["amount_scale_factor"] = float(f_amt)
-                        rt_turnover_diag["scaled_amounts"] = {
-                            str(c): (float(v) if np.isfinite(v) else None)
-                            for c, v in zip(use_idx["sec_code"].tolist(), pd.to_numeric(amt_scaled, errors="coerce").tolist())
-                        }
-                        mkt_amt = float(np.nansum(pd.to_numeric(amt_scaled, errors="coerce").values))
-                        if np.isfinite(mkt_amt) and mkt_amt > 0:
-                            market_turnover_for_theme = market_turnover_idx_only.copy()
-                            market_turnover_for_theme.loc[today_ts] = mkt_amt
-                            rt_theme_msgs.append(f"盘中全市场成交额(000001+399001)={mkt_amt/1e8:.1f}亿")
-                            mkt_ok = True
-        except Exception as e:
-            rt_theme_msgs.append(f"指数实时快照(adata)失败: {e}")
-
-        # Consistency rule: if any critical input missing, fallback to the same close day for both numerator & denominator.
-        if concept_ok and mkt_ok:
+        if concept_ok:
             theme_latest_dt = today_ts
+            try:
+                quotes = normalize_rt_index_df(adata_fetch_index_current()).assign(trade_date=today_ts)
+                theme_amounts = market_index_amounts(quotes).reindex([today_ts]).iloc[0]
+            except Exception as error:
+                rt_theme_msgs.append(f"指数实时快照(adata)失败: {error}")
+                theme_amounts = pd.Series(index=list(MARKET_INDICES), dtype=float)
+            scaled, scale = scale_amount_series_to_yuan(theme_amounts)
+            rt_turnover_diag.update(theme_amounts.to_dict())
+            rt_turnover_diag["amount_scale_factor"] = scale
+            rt_turnover_diag["scaled_amounts"] = scaled.to_dict()
+            market_turnover_for_theme = market_turnover_idx_only.copy()
+            market_turnover_for_theme.loc[today_ts] = scaled.sum(min_count=2)
         else:
-            concept_df_for_theme = concept_df
-            market_turnover_for_theme = market_turnover_idx_only
-            theme_latest_dt = panel_close_dt
-            if not concept_ok:
-                rt_theme_msgs.append("题材面板快照回退：概念成交额/涨跌幅快照不可用 → 使用最近收盘口径")
-            if not mkt_ok:
-                rt_theme_msgs.append("题材面板快照回退：000001/399001 成交额快照不可用 → 使用最近收盘口径")
+            st.caption(f"题材盘中行情缺失，显示 {panel_close_dt.date()} 收盘数据。")
+
+    missing_markets = [label for code, label in MARKET_INDICES.items() if pd.isna(theme_amounts[code])]
+    if missing_markets:
+        st.caption(f"{theme_latest_dt.date()} 缺少{'、'.join(missing_markets)}指数成交额，当日成交额占比显示为 —。")
     else:
-        theme_latest_dt = panel_close_dt
+        pass
 
     theme_tbl, theme_msgs = compute_theme_panel(concept_df_for_theme, name_map, market_turnover_for_theme, theme_latest_dt, int(theme_topk))
     theme_msgs = (rt_theme_msgs or []) + (theme_msgs or [])
