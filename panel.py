@@ -1003,6 +1003,22 @@ def validate_db_latest_day(stock_db: str, concept_db: Optional[str], tz_offset_h
             if index_max and (pd.Timestamp(index_max) < pd.Timestamp(expected_stock_day)):
                 issues.append(f"stock_db: index daily behind expected_stock_day ({index_max} < {expected_stock_day})")
 
+            try:
+                day_expr = f"substr(replace({date_col}, '/', '-'),1,10)"
+                history = con.execute(f"SELECT DISTINCT {day_expr} AS day FROM kline_daily "
+                                      f"WHERE {day_expr} < ? ORDER BY day DESC LIMIT 20", (expected_stock_day,))
+                sample_days = sorted(pd.Timestamp(row[0]) for row in history) + [pd.Timestamp(expected_stock_day)]
+                samples = stock_sample_coverage(load_stock_cross_section(con, sample_days), sample_days)
+                sample = samples.iloc[-1]
+                details["stock_sample_count"] = int(sample["stock_sample_count"])
+                details["stock_sample_baseline"] = float(sample["stock_sample_baseline"])
+                if not sample["stock_sample_ok"]:
+                    issues.append(f"stock_db: {expected_stock_day} 股票样本不足，{stock_sample_label(sample)}")
+                else:
+                    pass
+            except (sqlite3.Error, RuntimeError, ValueError, TypeError) as error:
+                issues.append(f"stock_db: {expected_stock_day} 股票有效样本核查失败：{error}")
+
             # required indices presence on expected_stock_day
             missing = []
             for c in REQUIRED_INDEX_CODES:
@@ -1584,8 +1600,8 @@ def load_stock_cross_section(con: sqlite3.Connection, dates: List[pd.Timestamp])
     df = df_from_sql(con, sql, tuple(date_strs))
     df["trade_date"] = normalize_date_series(df["trade_date_raw"])
     df["sec_code"] = df["sec_code"].apply(canonical_code)
-    df["change_pct"] = df["change_pct"].apply(safe_to_float)
-    df["amount"] = df["amount"].apply(safe_to_float)
+    df["change_pct"] = df["change_pct"].apply(safe_to_float).astype(float)
+    df["amount"] = df["amount"].apply(safe_to_float).astype(float)
     df["close"] = df["close"].apply(safe_to_float)
     return df.dropna(subset=["trade_date", "sec_code"])
 
@@ -1933,6 +1949,24 @@ def compute_etf_share_pct(etf_df: pd.DataFrame, dates: List[pd.Timestamp]) -> Tu
 # ----------------------------
 # Sentiment computation
 # ----------------------------
+def valid_stock_quotes(stocks):
+    return stocks["sec_code"].ne("") & np.isfinite(stocks["change_pct"]) & np.isfinite(stocks["amount"])
+
+
+def stock_sample_coverage(stocks, dates):
+    counts = stocks.loc[valid_stock_quotes(stocks)].groupby("trade_date")["sec_code"].nunique().reindex(dates, fill_value=0)
+    median = counts.shift().rolling(20).median()
+    return pd.DataFrame({
+        "stock_sample_count": counts,
+        "stock_sample_baseline": median.fillna(3000),
+        "stock_sample_ok": counts.gt(0) & counts.ge((median * 0.8).fillna(3000)),
+    })
+
+
+def stock_sample_label(sample):
+    return f"有效样本 {int(sample['stock_sample_count'])} 只（基准 {sample['stock_sample_baseline']:g}）"
+
+
 def compute_daily_sentiment(
     stock_df: pd.DataFrame,
     index_df: pd.DataFrame,
@@ -1940,6 +1974,7 @@ def compute_daily_sentiment(
     dates: List[pd.Timestamp],
     weights: Dict[str, float],
     hot_top_n: int = 100,
+    coverage: pd.DataFrame | None = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Compute daily sentiment metrics from local DB data.
 
@@ -1949,8 +1984,10 @@ def compute_daily_sentiment(
     """
 
     msgs: List[str] = []
-    if stock_df is None or stock_df.empty:
-        return pd.DataFrame(), ["stock_df empty (no stock cross-section in DB for selected dates)"]
+    if stock_df is None:
+        return pd.DataFrame(), ["stock_df missing"]
+    else:
+        coverage = stock_sample_coverage(stock_df, dates) if coverage is None else coverage.reindex(dates)
 
     df = stock_df.copy()
     df = df.dropna(subset=["trade_date", "change_pct", "amount"]).copy()
@@ -1958,7 +1995,7 @@ def compute_daily_sentiment(
     df["change_pct"] = df["change_pct"].apply(safe_to_float)
     df["amount"] = df["amount"].apply(safe_to_float)
 
-    df = df.dropna(subset=["trade_date"]).copy()
+    df = df.loc[valid_stock_quotes(df)].copy()
     df["is_flat"] = np.isclose(df["change_pct"].fillna(0), 0.0)
 
     g = df.groupby("trade_date")
@@ -1982,6 +2019,7 @@ def compute_daily_sentiment(
         hot_ret_pct = df.groupby("trade_date")[["amount","change_pct"]].apply(hot_mean, include_groups=False).reindex(dates)  # percent
     except TypeError:
         hot_ret_pct = df.groupby("trade_date")[["amount","change_pct"]].apply(hot_mean).reindex(dates)  # percent
+    hot_ret_pct = pd.Series(index=dates, dtype=float) if df.empty else hot_ret_pct
     hot_excess = ((hot_ret_pct - allA_ew_pct.reindex(dates)) / 100.0).reindex(dates)
 
     # style: zz1000 - hs300 (decimal returns)
@@ -2029,7 +2067,7 @@ def compute_daily_sentiment(
     etf_pct, etf_msgs = compute_etf_share_pct(etf_df, dates)
     msgs.extend(etf_msgs)
 
-    out = pd.DataFrame(index=dates)
+    out = coverage.copy()
     out.index.name = "trade_date"
     out["allA_ew_ret"] = allA_ew_ret
     out["up_cnt"] = up_cnt.reindex(dates)
@@ -2040,6 +2078,9 @@ def compute_daily_sentiment(
     out["rel_zz1000_hs300"] = rel.reindex(dates)
     out["etf_eq_share_pct"] = etf_pct.reindex(dates)
     out["turnover_rel_ma10"] = turnover_rel_ma10.reindex(dates)
+
+    stock_metrics = ["allA_ew_ret", "up_cnt", "down_cnt", "up_ratio", "up_down_ratio", "hot_excess"]
+    out.loc[~out["stock_sample_ok"], stock_metrics] = np.nan
 
     # composite sentiment score (raw weighted z; no percentile mapping)
     zf = pd.DataFrame(index=out.index)
@@ -3436,22 +3477,30 @@ def compute_intraday_snapshot_row(
         return None, qvix_info, msgs + ["AkShare 实时A股行情为空（过滤后无沪深A）。"]
 
     # compute intraday factors
-    allA_ew_pct = float(s["change_pct"].mean())
+    valid_quotes = s.loc[valid_stock_quotes(s)]
+    allA_ew_pct = float(valid_quotes["change_pct"].mean())
     allA_ew_ret = allA_ew_pct / 100.0
 
-    is_flat = np.isclose(s["change_pct"].fillna(0.0), 0.0)
-    non_flat = s.loc[~is_flat]
+    is_flat = np.isclose(valid_quotes["change_pct"].fillna(0.0), 0.0)
+    non_flat = valid_quotes.loc[~is_flat]
     up_cnt = int((non_flat["change_pct"] > 0).sum())
     down_cnt = int((non_flat["change_pct"] < 0).sum())
     denom = up_cnt + down_cnt
     up_ratio = (up_cnt / denom) if denom > 0 else np.nan
     up_down_ratio = (up_cnt / down_cnt) if down_cnt > 0 else np.nan
 
-    hot_excess = np.nan
-    if s["amount"].notna().any():
-        sub = s.nlargest(int(hot_top_n), "amount")
-        hot_ret_pct = float(sub["change_pct"].mean()) if len(sub) else np.nan
-        hot_excess = (hot_ret_pct - allA_ew_pct) / 100.0
+    hot_quotes = valid_quotes.nlargest(int(hot_top_n), "amount")
+    hot_excess = (hot_quotes["change_pct"].mean() - allA_ew_pct) / 100.0
+    counts = d.loc[d["trade_date"] < today_ts, "stock_sample_count"].tail(20)
+    sample_count = valid_quotes["sec_code"].nunique()
+    baseline = counts.median() if len(counts) == 20 else 3000
+    minimum = 0.8 * baseline if len(counts) == 20 else 3000
+    sample_ok = sample_count > 0 and sample_count >= minimum
+    sample = {"stock_sample_count": sample_count, "stock_sample_baseline": baseline, "stock_sample_ok": sample_ok}
+    if not sample_ok:
+        allA_ew_ret = up_cnt = down_cnt = up_ratio = up_down_ratio = hot_excess = np.nan
+    else:
+        pass
     # style rel: zz1000 - hs300 from realtime index spot (fallback to min data)
     rel = np.nan
     hs_pct = np.nan
@@ -3553,6 +3602,7 @@ def compute_intraday_snapshot_row(
     if not keys:
         # still output row w/ NaN score
         row = {
+            **sample,
             "trade_date": today_ts,
             "allA_ew_ret": allA_ew_ret,
             "up_cnt": up_cnt,
@@ -3642,6 +3692,7 @@ def compute_intraday_snapshot_row(
     z_mom_all = zscore(mom_all, 20, 5)
 
     row = {
+        **sample,
         "trade_date": today_ts,
         "allA_ew_ret": allA_ew_ret,
         "up_cnt": up_cnt,
@@ -3887,12 +3938,15 @@ def main():
                 st.error(f"{stock_db} 中不存在表 kline_daily")
                 return
 
-            dates = last_n_trade_dates(conS, "kline_daily", "trade_date", int(lookback))
+            sample_dates = last_n_trade_dates(conS, "kline_daily", "trade_date", int(lookback) + 20)
+            dates = sample_dates[-int(lookback):]
             if len(dates) < 5:
                 st.error("本地 kline_daily 可用交易日过少，无法计算。")
                 return
 
-            stock_df = load_stock_cross_section(conS, dates)
+            history_stocks = load_stock_cross_section(conS, sample_dates)
+            coverage = stock_sample_coverage(history_stocks, sample_dates)
+            stock_df = history_stocks.loc[history_stocks["trade_date"].isin(dates)]
             index_df = load_index_series(conS, [CODE_SH000001, CODE_SZ399001, CODE_HS300, CODE_ZZ1000], dates)
             # market turnover denominator (per spec: ALWAYS prefer indices 000001+399001; fill missing days with stock sum)
             market_turnover = build_market_turnover(index_df=index_df, stock_df=stock_df, dates=dates, msgs=msgs_turnover)
@@ -4017,7 +4071,7 @@ def main():
                 st.write("核验信息读取失败：", e)
 
 
-    daily, msgs = compute_daily_sentiment(stock_df, index_df, etf_df, dates, weights, int(hot_top))
+    daily, msgs = compute_daily_sentiment(stock_df, index_df, etf_df, dates, weights, int(hot_top), coverage)
     # intraday snapshot placeholders (defined early to avoid NameError)
     intraday_row = None
     intraday_msgs: List[str] = []
@@ -4215,6 +4269,11 @@ def main():
                     st.write(f"- {m}")
 
     st.subheader("市场情绪")
+    st.caption(stock_sample_label(last))
+    if not last["stock_sample_ok"]:
+        st.warning("股票样本不足，涨跌家数、全A等权涨跌幅与热股超额显示为 —。")
+    else:
+        pass
     try:
         now_cn2 = _now_with_tz_offset(int(tz_offset))
         is_trade2 = is_cn_trading_time(now_cn2, int(tz_offset))

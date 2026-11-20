@@ -1,5 +1,6 @@
 """Render the whole panel on synthetic data with every network call stubbed out."""
 import datetime as dt
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,29 @@ class PanelSmokeTests(unittest.TestCase):
         theme = at.dataframe[-1].value
         self.assertEqual(len(theme), 30)  # default TopK
         self.assertIn("概念名称", theme.columns)
+
+    def test_live_sample_counts_the_same_valid_fields_as_the_close_baseline(self):
+        quotes = pd.DataFrame({"sec_code": [str(600000 + i) for i in range(300)],
+                               "change_pct": 1.0, "amount": [1e7] * 239 + [np.nan] * 61})
+        indices = pd.DataFrame({"sec_code": ["000300", "000852"], "change_pct": [0.1, 0.2]})
+        with mock.patch.object(panel, "ak_fetch_a_spot_any", return_value=(quotes, "fixture")), \
+             mock.patch.object(panel, "ak_fetch_index_spot_any", return_value=(indices, "fixture")):
+            # 复用既有 AppTest 入口及其页面无异常断言。
+            rendered = self._run(dt.datetime(2026, 10, 14, 10, 30))  # noqa: leading-underscore
+        self.assertIn("有效样本 239 只（基准 300）", [caption.value for caption in rendered.caption])
+        self.assertEqual(_metric(rendered, "全A等权涨跌幅").value, "—")
+        self.assertEqual(_metric(rendered, "小盘-大盘相对").value, "0.10%")
+
+    def test_partial_stock_day_labels_sample_and_withholds_all_a_metrics(self):
+        with sqlite3.connect(Path(panel.app_dir()) / "data/a_share_mvp.db") as connection:
+            connection.execute("DELETE FROM kline_daily WHERE trade_date=? AND sec_type='stock' AND sec_code != '600000'", (DAYS[-1],))
+        # 复用既有 AppTest 入口及其页面无异常断言。
+        rendered = self._run(dt.datetime(2026, 10, 13, 20))  # noqa: leading-underscore
+        self.assertIn("有效样本 1 只（基准 300）", [caption.value for caption in rendered.caption])
+        for label in ("全A等权涨跌幅", "涨跌家数比", "热股超额"):
+            self.assertEqual(_metric(rendered, label).value, "—")
+        self.assertNotEqual(_metric(rendered, "小盘-大盘相对").value, "—")
+        self.assertEqual(len(rendered.dataframe[-1].value), 30)
 
     def test_diagnostics_hidden_until_debug_is_on(self) -> None:
         now = dt.datetime(2026, 10, 13, 20, 0)
