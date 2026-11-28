@@ -318,6 +318,56 @@ class IncrementalRecoveryTests(unittest.TestCase):
         self.assertFalse(validation["ok"])
         self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
 
+    def test_failed_concept_repair_clears_partial_day_with_or_without_legacy_table(self) -> None:
+        day = self.days[-1].replace("-", "/")
+        stock_child = panel.run_cmd
+        for dual in (False, True):
+            with self.subTest(dual=dual):
+                path = self.base / f"concept-{dual}.db"
+                make_concept_db(path, self.days[-2:], n_concepts=2)
+                with sqlite3.connect(path) as con:
+                    if dual:
+                        con.execute("CREATE TABLE concept_kline_ths AS SELECT * FROM concept_kline")
+                        legacy = con.execute("SELECT * FROM concept_kline_ths ORDER BY trade_date, concept_code").fetchall()
+                    else:
+                        legacy = []
+                    con.execute("DELETE FROM concept_kline WHERE trade_date=?", (day,))
+                    original = con.execute("SELECT * FROM concept_kline ORDER BY trade_date, concept_code").fetchall()
+                self.assertEqual(len(original), 2)
+
+                def partial_child(command: list[str]) -> tuple[int, str]:
+                    if str(path) in command:
+                        with sqlite3.connect(path) as writer:
+                            writer.execute("INSERT OR REPLACE INTO concept_kline (trade_date, concept_code, close) "
+                                           "VALUES (?, '885999', 11)", (day,))
+                        return 9, "partial concept write"
+                    else:
+                        return stock_child(command)
+
+                with mock.patch.object(panel, "run_cmd", side_effect=partial_child):
+                    ok, logs, validation = panel.repair_latest_trade_day_daily(str(self.paths["stock"]), str(path), None)
+                self.assertFalse(ok)
+                self.assertIn("concept rc=9", " ".join(validation["issues"]))
+                with sqlite3.connect(path) as con:
+                    self.assertEqual(con.execute("SELECT * FROM concept_kline ORDER BY trade_date, concept_code").fetchall(), original)
+                    if dual:
+                        self.assertEqual(con.execute("SELECT * FROM concept_kline_ths ORDER BY trade_date, concept_code").fetchall(), legacy)
+                    else:
+                        self.assertFalse(panel.table_exists(con, "concept_kline_ths"))
+
+    def test_dual_table_repair_refreshes_current_daily_writer(self) -> None:
+        path = self.paths["concept"]
+        with sqlite3.connect(path) as con:
+            con.execute("CREATE TABLE concept_kline_ths AS SELECT * FROM concept_kline")
+            day = self.days[-1].replace("-", "/")
+            con.execute("UPDATE concept_kline SET close=-7 WHERE trade_date=?", (day,))
+        ok, logs, validation = panel.repair_latest_trade_day_daily(*map(str, self.paths.values()))
+        self.assertTrue(ok, logs)
+        with sqlite3.connect(path) as con:
+            original = set(self.saved["concept"]["concept_kline"])
+            self.assertEqual(set(con.execute("SELECT * FROM concept_kline")), original)
+            self.assertEqual(set(con.execute("SELECT * FROM concept_kline_ths")), original)
+
     def test_required_index_query_errors_reach_backfill_log(self) -> None:
         missing_table = str(self.base / "empty.sqlite")
         with mock.patch.object(panel, "run_cmd", return_value=(0, "finished")):

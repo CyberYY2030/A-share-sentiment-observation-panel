@@ -1174,7 +1174,8 @@ def prepare_repair_day(path: str, trade_date: str, domain: str) -> RepairDayBack
             params = (trade_date, *REQUIRED_INDEX_CODES)
             identity = (schema["sec_type"], schema["code"])
         else:
-            table = "concept_kline_ths" if table_exists(connection, "concept_kline_ths") else "concept_kline"
+            # Daily backfill writes concept_kline, which the panel also reads first.
+            table = "concept_kline" if table_exists(connection, "concept_kline") else "concept_kline_ths"
             schema = detect_concept_kline_schema(connection, table)
             scope = delete_scope = ""
             identity = (schema["code"],)
