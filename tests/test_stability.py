@@ -235,7 +235,7 @@ class IncrementalRecoveryTests(unittest.TestCase):
             self.assertLessEqual(self.days[-n], missing[0])
         self._assert_complete()
 
-    def test_repair_rolls_back_on_etf_child_failure_and_older_remote_day(self):
+    def test_repair_rolls_back_on_etf_child_failure_and_older_remote_day(self) -> None:
         day = self.days[-1]
         previous = self.days[-2]
         for failure in ("etf", "earlier close"):
@@ -243,7 +243,7 @@ class IncrementalRecoveryTests(unittest.TestCase):
                 if failure == "etf":
                     with sqlite3.connect(self.paths["etf"]) as connection:
                         connection.execute("DELETE FROM etf_total WHERE trade_date=?", (day,))
-                    def backfill(command):
+                    def backfill(command: list[str]) -> tuple[int, str]:
                         if str(self.paths["etf"]) in command:
                             return 7, "failed"
                         else:
@@ -265,9 +265,9 @@ class IncrementalRecoveryTests(unittest.TestCase):
                     count = connection.execute("SELECT COUNT(*) FROM concept_kline WHERE trade_date=?", (day.replace("-", "/"),)).fetchone()[0]
                 self.assertEqual(count, 120)
 
-    def test_success_exit_with_partial_target_day_restores_original_codes(self):
+    def test_success_exit_with_partial_target_day_restores_original_codes(self) -> None:
         day = self.days[-1]
-        def write_one(command):
+        def write_one(command: list[str]) -> tuple[int, str]:
             path = Path(command[command.index("--db") + 1])
             if path == self.paths["stock"]:
                 table = "kline_daily"
@@ -285,8 +285,8 @@ class IncrementalRecoveryTests(unittest.TestCase):
         with sqlite3.connect(self.paths["concept"]) as connection:
             self.assertEqual(set(connection.execute("SELECT * FROM concept_kline")), set(self.saved["concept"]["concept_kline"]))
 
-    def test_one_blocked_restore_still_restores_other_database_and_returns_log(self):
-        def failed_child(command):
+    def test_one_blocked_restore_still_restores_other_database_and_returns_log(self) -> None:
+        def failed_child(command: list[str]) -> tuple[int, str]:
             with sqlite3.connect(self.paths["stock"]) as connection:
                 connection.execute("CREATE TRIGGER IF NOT EXISTS block_restore BEFORE INSERT ON kline_daily "
                                    "BEGIN SELECT RAISE(ABORT, 'fixture denied insert'); END")
@@ -299,9 +299,9 @@ class IncrementalRecoveryTests(unittest.TestCase):
         with sqlite3.connect(self.paths["concept"]) as connection:
             self.assertEqual(set(connection.execute("SELECT * FROM concept_kline")), set(self.saved["concept"]["concept_kline"]))
 
-    def test_failed_repair_restores_original_rows_after_partial_child_writes(self):
+    def test_failed_repair_restores_original_rows_after_partial_child_writes(self) -> None:
         day = self.days[-1]
-        def failed_child(command):
+        def failed_child(command: list[str]) -> tuple[int, str]:
             with sqlite3.connect(self.paths["stock"]) as connection:
                 connection.execute("UPDATE kline_daily SET close=-7 WHERE trade_date=?", (day,))
             with sqlite3.connect(self.paths["concept"]) as connection:
@@ -318,7 +318,7 @@ class IncrementalRecoveryTests(unittest.TestCase):
         self.assertFalse(validation["ok"])
         self.assertTrue(any("已回滚 424 行" in line for line in logs), logs)
 
-    def test_required_index_query_errors_reach_backfill_log(self):
+    def test_required_index_query_errors_reach_backfill_log(self) -> None:
         missing_table = str(self.base / "empty.sqlite")
         with mock.patch.object(panel, "run_cmd", return_value=(0, "finished")):
             dates, logs = panel.maybe_backfill_all(missing_table, None, None, force=True)

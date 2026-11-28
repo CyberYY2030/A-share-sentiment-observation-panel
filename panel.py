@@ -775,7 +775,7 @@ def calc_backfill_days(local_d: Optional[str], remote_d: Optional[str], cap: int
 
 
 
-def missing_required_indices(stock_db, day):
+def missing_required_indices(stock_db: str, day: str) -> list[str]:
     with closing(connect(stock_db)) as connection:
         placeholders = ",".join("?" for code in REQUIRED_INDEX_CODES)
         rows = connection.execute(f"SELECT DISTINCT sec_code FROM kline_daily WHERE sec_type='index' "
@@ -785,7 +785,7 @@ def missing_required_indices(stock_db, day):
 
 
 def maybe_backfill_all(stock_db: str, concept_db: str | None, etf_db: str | None, force: bool = False,
-                       return_codes: dict | None = None) -> tuple[dict, list[str]]:
+                       return_codes: dict[str, int] | None = None) -> tuple[dict[str, str | None], list[str]]:
     """Update DBs via *daily close* endpoints (baostock/adata) if local DB is behind the interface.
     - Stock/index DB: baostock daily kline (with indexes)
     - Concept DB: adata daily kline (THS concept index)
@@ -1145,14 +1145,14 @@ class RepairDayBackup:
     deleted: int
     identity: tuple
 
-    def missing_originals(self):
+    def missing_originals(self) -> int:
         expected = {tuple(row[column] for column in self.identity) for row in self.rows}
         identifiers = ",".join(self.identity)
         with closing(connect(self.path)) as connection:
             present = connection.execute(f"SELECT {identifiers} FROM {self.table} WHERE {self.predicate}", self.params)
             return len(expected.difference(map(tuple, present)))
 
-    def restore(self):
+    def restore(self) -> None:
         with closing(connect(self.path)) as connection, connection:
             connection.execute(f"DELETE FROM {self.table} WHERE {self.predicate}", self.params)
             placeholders = ",".join("?" for column in self.columns)
@@ -1160,7 +1160,7 @@ class RepairDayBackup:
             connection.executemany(f"INSERT INTO {self.table} ({columns}) VALUES ({placeholders})", self.rows)
 
 
-def prepare_repair_day(path, trade_date, domain):
+def prepare_repair_day(path: str, trade_date: str, domain: str) -> RepairDayBackup | None:
     with closing(connect(path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         if domain == "stock":
@@ -1226,6 +1226,7 @@ def repair_latest_trade_day_daily(stock_db: str, concept_db: Optional[str], etf_
     except Exception as error:
         failures = [str(error)]
 
+    # note (Y): T6 §1 requires restoring original target-day rows and removing partial writes on backfill failure.
     if failures:
         restored = 0
         for domain, backup in backups.items():
@@ -1633,10 +1634,12 @@ def load_index_series(con: sqlite3.Connection, codes: List[str], dates: List[pd.
     return df.dropna(subset=["trade_date", "sec_code"])
 
 
+# note (Y): T6 §3 requires positive finite turnover from both markets on the same day.
+# If either is missing, label the market and withhold the share while keeping available theme quotes.
 MARKET_INDICES = {CODE_SH000001: "沪市（000001）", CODE_SZ399001: "深市（399001）"}
 
 
-def market_index_amounts(quotes):
+def market_index_amounts(quotes: pd.DataFrame | None) -> pd.DataFrame:
     columns = ["trade_date", "sec_code", "amount"]
     if quotes is None or not set(columns).issubset(quotes.columns):
         return pd.DataFrame(columns=list(MARKET_INDICES), dtype=float)
@@ -1950,11 +1953,13 @@ def compute_etf_share_pct(etf_df: pd.DataFrame, dates: List[pd.Timestamp]) -> Tu
 # ----------------------------
 # Sentiment computation
 # ----------------------------
-def valid_stock_quotes(stocks):
+def valid_stock_quotes(stocks: pd.DataFrame) -> pd.Series:
     return stocks["sec_code"].ne("") & np.isfinite(stocks["change_pct"]) & np.isfinite(stocks["amount"])
 
 
-def stock_sample_coverage(stocks, dates):
+def stock_sample_coverage(stocks: pd.DataFrame, dates: list[pd.Timestamp]) -> pd.DataFrame:
+    # note (Y): T6 §2 counts distinct nonempty codes with finite return and amount. Require a positive count
+    # and at least 80% of the previous 20 sessions' median, or 3,000 stocks with shorter history.
     counts = stocks.loc[valid_stock_quotes(stocks)].groupby("trade_date")["sec_code"].nunique().reindex(dates, fill_value=0)
     median = counts.shift().rolling(20).median()
     return pd.DataFrame({
@@ -1964,7 +1969,7 @@ def stock_sample_coverage(stocks, dates):
     })
 
 
-def stock_sample_label(sample):
+def stock_sample_label(sample: pd.Series) -> str:
     return f"有效样本 {int(sample['stock_sample_count'])} 只（基准 {sample['stock_sample_baseline']:g}）"
 
 
@@ -3488,6 +3493,7 @@ def compute_intraday_snapshot_row(
     hot_excess = (hot_quotes["change_pct"].mean() - allA_ew_pct) / 100.0
     counts = d.loc[d["trade_date"] < today_ts, "stock_sample_count"].tail(20)
     sample_count = valid_quotes["sec_code"].nunique()
+    # note (Y): T6 §2 applies the same coverage threshold intraday as at the close.
     baseline = counts.median() if len(counts) == 20 else 3000
     minimum = 0.8 * baseline if len(counts) == 20 else 3000
     sample_ok = sample_count > 0 and sample_count >= minimum

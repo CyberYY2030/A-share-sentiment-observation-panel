@@ -56,7 +56,7 @@ class DbValidationTests(unittest.TestCase):
         self.assertEqual(result["details"]["concept_rows_on_expected"], 150)
         self.assertTrue(any("too few rows" in s for s in result["issues"]), result["issues"])
 
-    def test_stock_sample_median_boundary_and_short_history_floor(self):
+    def test_stock_sample_median_boundary_and_short_history_floor(self) -> None:
         for history, count, baseline, expected in [
             (21, 15, 20, False), (21, 16, 20, True), (20, 0, 20, False),
             (19, 2999, 3000, False), (19, 3000, 3000, True),
@@ -79,7 +79,7 @@ class DbValidationTests(unittest.TestCase):
                 self.assertEqual(checked["details"]["stock_sample_count"], count)
                 self.assertEqual(checked["details"]["stock_sample_baseline"], baseline)
 
-    def test_index_only_history_reports_zero_valid_stocks(self):
+    def test_index_only_history_reports_zero_valid_stocks(self) -> None:
         days = trade_days("2026-10-13", 21)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "stock.db"
@@ -90,7 +90,7 @@ class DbValidationTests(unittest.TestCase):
         self.assertFalse(checked["ok"])
         self.assertIn("有效样本 0 只（基准 0）", " ".join(checked["issues"]))
 
-    def test_sample_query_failure_keeps_independent_index_diagnostics(self):
+    def test_sample_query_failure_keeps_independent_index_diagnostics(self) -> None:
         days = trade_days("2026-10-13", 21)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "stock.db"
